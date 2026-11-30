@@ -204,10 +204,15 @@ fun UpdateDialog(onDismiss: () -> Unit) {
                         else "下载完成。系统尚未允许墨阅安装应用，请点「安装」并按提示开启权限。"
                     )
 
-                    is UpdateState.Failed -> Text(
-                        s.message,
-                        color = MaterialTheme.colorScheme.error,
-                    )
+                    is UpdateState.Failed -> Column {
+                        Text(s.message, color = MaterialTheme.colorScheme.error)
+                        Text(
+                            "也可以用浏览器打开 github.com/wacaoniu/MoYue/releases 手动查看",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
                 }
             }
         },

@@ -21,7 +21,23 @@ object UpdateChecker {
     )
 
     /** 拉取最新 Release；失败抛异常（中文提示），无 APK 资产返回 null */
-    fun check(): ReleaseInfo? {
+    fun check(): ReleaseInfo? = try {
+        checkInternal()
+    } catch (e: Exception) {
+        throw RuntimeException(friendlyError(e))
+    }
+
+    /** 网络类异常翻成用户能看懂的中文（直连 GitHub 在部分移动网络下会被中断） */
+    private fun friendlyError(e: Throwable): String {
+        val msg = e.message ?: ""
+        val network = e is java.io.IOException ||
+            msg.contains("stream", true) || msg.contains("timeout", true) ||
+            msg.contains("resolve", true) || msg.contains("connection", true)
+        return if (network) "网络连接失败：GitHub 在部分移动网络下无法直连，请切换 Wi-Fi 后重试"
+        else "检查更新失败：${e.message ?: "未知错误"}"
+    }
+
+    private fun checkInternal(): ReleaseInfo? {
         val conn = URL(API).openConnection() as HttpURLConnection
         return try {
             conn.connectTimeout = 10_000
