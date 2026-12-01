@@ -3,6 +3,7 @@ package com.moyue.reader.ui
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -124,6 +125,9 @@ fun LibraryScreen(
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     val selectionMode = selected.isNotEmpty()
     fun exitSelection() { selected = emptySet() }
+
+    // 多选模式下系统返回先退出选择，而不是直接退出应用；非选择态仍由系统默认处理（退出）
+    BackHandler(enabled = selectionMode) { exitSelection() }
 
     var showSeriesPicker by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }

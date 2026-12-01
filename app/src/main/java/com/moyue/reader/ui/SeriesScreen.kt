@@ -1,5 +1,6 @@
 package com.moyue.reader.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -57,6 +58,11 @@ fun SeriesScreen(
 
     var showRename by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+
+    // 系统返回：选择模式下先退出选择，否则回书架（不直接退出应用）
+    BackHandler {
+        if (selectionMode) exitSelection() else onBack()
+    }
 
     if (showRename) {
         RenameSeriesDialog(
