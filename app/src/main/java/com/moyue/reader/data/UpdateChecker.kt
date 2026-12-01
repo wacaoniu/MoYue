@@ -12,11 +12,13 @@ import java.security.MessageDigest
 object UpdateChecker {
 
     private const val API = "https://api.github.com/repos/wacaoniu/MoYue/releases/latest"
+    private const val LATEST_REDIRECT = "https://github.com/wacaoniu/MoYue/releases/latest"
     private const val UA = "MoYue-Android"
+    private val TAG_IN_LOCATION = Regex("""/releases/tag/([^/?#]+)""")
 
     // 国内直连 GitHub 存放资产的 CDN 常被限速到几 KB/s（能连上、下不动）：
-    // 直连探测太慢就依次换这些加速镜像（前缀 + 原始下载地址）。仅当 API 给出 sha256 时才启用镜像，
-    // 下载完必须与 GitHub 的 digest 一致，镜像无法篡改安装包。
+    // 直连探测太慢就依次换这些加速镜像（前缀 + 原始下载地址）。镜像是第三方，安装前会校验 APK 签名
+    // 必须与手机上已装的一致（见 UpdateDialog.installBlocker），镜像无法冒名安装；有 sha256 时还会先比对摘要。
     private val MIRRORS = listOf("https://ghfast.top/", "https://gh-proxy.com/")
 
     // 每个源先探测这么久，期间下到的字节数不到 PROBE_MIN_BYTES 就视为太慢，换下一个源
@@ -33,15 +35,27 @@ object UpdateChecker {
         val apkSha256: String?, // GitHub API 给出的安装包 sha256（asset.digest），没有则 null
     )
 
-    /** 拉取最新 Release；失败抛异常（中文提示），无 APK 资产返回 null */
-    fun check(): ReleaseInfo? = try {
-        try {
-            checkInternal()
+    /** 拉取最新 Release；失败抛异常（中文提示），无 APK 资产返回 null。
+     *  API 不可用时（匿名配额 60 次/小时/IP 很容易用光返回 403，或移动网络下连接被重置）
+     *  改走不占配额的发布页跳转。 */
+    fun check(): ReleaseInfo? {
+        val apiError: Exception = try {
+            return checkInternal()
         } catch (e: IOException) {
-            checkInternal() // 移动网络下首个连接常被重置，重试一次再报错
+            try {
+                return checkInternal()
+            } catch (e2: Exception) {
+                e2
+            }
+        } catch (e: Exception) {
+            e
         }
-    } catch (e: Exception) {
-        throw RuntimeException(friendlyError(e))
+        try {
+            return checkViaRedirect()
+        } catch (_: IOException) {
+            // 两条路都不通，按 API 的错误提示
+        }
+        throw RuntimeException(friendlyError(apiError))
     }
 
     /** 网络类异常翻成用户能看懂的中文（直连 GitHub 在部分移动网络下会被中断） */
@@ -103,12 +117,42 @@ object UpdateChecker {
         return strictlyGreater
     }
 
-    /** 文件是否就是这次发布的完整安装包：有 sha256 按摘要比对，否则按大小比对 */
+    /** 备用检查：github.com/<repo>/releases/latest 会 302 到最新 release 的 tag 页，不限流。
+     *  拿不到更新说明/大小/sha256；安装包地址按发版约定拼接（资产固定命名为 MoYue-Android-<tag>.apk）。 */
+    private fun checkViaRedirect(): ReleaseInfo? {
+        val conn = URL(LATEST_REDIRECT).openConnection() as HttpURLConnection
+        try {
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 15_000
+            conn.setRequestProperty("User-Agent", UA)
+            val code = conn.responseCode
+            val location = conn.getHeaderField("Location") ?: ""
+            val tag = TAG_IN_LOCATION.find(location)?.groupValues?.get(1)?.trim()
+                ?: throw IOException("HTTP $code")
+            val version = tag.removePrefix("v").trim()
+            if (version.isEmpty()) return null
+            return ReleaseInfo(
+                tag = tag,
+                version = version,
+                notes = "",
+                apkUrl = "https://github.com/wacaoniu/MoYue/releases/download/$tag/MoYue-Android-$tag.apk",
+                apkSize = -1L,
+                apkSha256 = null,
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** 文件是否就是这次发布的完整安装包：有 sha256 按摘要比对，否则按大小比对；两者都没有（备用检查）时
+     *  只要求非空，完整性交给安装前的 APK 解析与签名校验 */
     fun isIntact(file: File, info: ReleaseInfo): Boolean {
         if (!file.isFile || file.length() == 0L) return false
         val sha = info.apkSha256
         if (sha != null) return sha256(file) == sha
-        return expectedSize(info) > 0 && file.length() == expectedSize(info)
+        val size = expectedSize(info)
+        return size <= 0 || file.length() == size
     }
 
     /** 下载到 dest；onProgress(已下载字节, 总字节, 是否经加速镜像) 回调进度（总字节未知时为 -1）。
@@ -122,7 +166,7 @@ object UpdateChecker {
     ) {
         val sources = buildList {
             add(info.apkUrl)
-            if (info.apkSha256 != null) MIRRORS.forEach { add(it + info.apkUrl) }
+            MIRRORS.forEach { add(it + info.apkUrl) }
         }
         dest.parentFile?.mkdirs()
         // 上次没下完的半截文件接着下（已下的前缀可信，最终还有 sha256 兜底）
