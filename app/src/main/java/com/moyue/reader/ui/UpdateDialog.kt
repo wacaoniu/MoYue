@@ -1,8 +1,13 @@
 package com.moyue.reader.ui
 
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -35,6 +40,7 @@ import androidx.core.content.FileProvider
 import com.moyue.reader.data.UpdateChecker
 import com.moyue.reader.data.UpdateChecker.ReleaseInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -45,7 +51,7 @@ private sealed interface UpdateState {
     data object Checking : UpdateState
     data class Latest(val version: String) : UpdateState
     data class Available(val info: ReleaseInfo) : UpdateState
-    data class Downloading(val read: Long, val total: Long) : UpdateState
+    data class Downloading(val read: Long, val total: Long, val viaMirror: Boolean) : UpdateState
     data class Ready(val file: File, val info: ReleaseInfo) : UpdateState
     data class Failed(val message: String) : UpdateState
 }
@@ -64,32 +70,71 @@ fun UpdateDialog(onDismiss: () -> Unit) {
         }.getOrNull() ?: "?"
     }
 
-    fun apkFile(info: ReleaseInfo): File =
-        File(context.getExternalFilesDir(null) ?: context.filesDir, "updates/MoYue-${info.version}.apk")
+    // 下到内部 cache 目录（与系统安装器配合最稳，无需存储权限）
+    fun apkFile(info: ReleaseInfo): File = File(context.cacheDir, "updates/MoYue-${info.version}.apk")
 
     fun canInstallApk(): Boolean = context.packageManager.canRequestPackageInstalls()
 
+    /** 安装前预检：返回不能安装的原因，null 表示可以装 */
+    @Suppress("DEPRECATION")
+    fun installBlocker(file: File): String? {
+        val pm = context.packageManager
+        val archive: Array<Signature> = runCatching {
+            if (Build.VERSION.SDK_INT >= 28) {
+                pm.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNING_CERTIFICATES)?.signingInfo?.apkContentsSigners
+            } else {
+                pm.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNATURES)?.signatures
+            }
+        }.getOrNull() ?: return "安装包无法解析（文件可能已损坏），请重新下载"
+        val installed: Array<Signature> = runCatching {
+            if (Build.VERSION.SDK_INT >= 28) {
+                pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo?.apkContentsSigners
+            } else {
+                pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES).signatures
+            }
+        }.getOrNull() ?: return null // 读不到已装签名就不拦，交给系统安装器
+        val same = archive.map { it.toCharsString() }.toSet() == installed.map { it.toCharsString() }.toSet()
+        return if (same) null
+        else "无法覆盖安装：手机上的墨阅与本安装包签名不一致（可能是早期调试版），需要卸载后重新安装（书架与阅读进度会清空）"
+    }
+
     fun launchInstall(file: File) {
+        installBlocker(file)?.let { state = UpdateState.Failed(it); return }
         runCatching {
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             context.startActivity(
                 Intent(Intent.ACTION_VIEW).apply {
                     setDataAndType(uri, "application/vnd.android.package-archive")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             )
         }.onFailure { state = UpdateState.Failed("无法启动安装：${it.message ?: "未知错误"}") }
     }
 
-    fun openInstallPermission() {
+    // 从「安装未知应用」设置页返回：已授权就直接接着装，不用再点一次
+    var pendingInstall by remember { mutableStateOf<File?>(null) }
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        val file = pendingInstall
+        pendingInstall = null
+        if (file != null && canInstallApk()) launchInstall(file)
+    }
+
+    fun openInstallPermission(file: File) {
+        pendingInstall = file
         runCatching {
-            context.startActivity(
-                Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${context.packageName}"),
-                )
+            permissionLauncher.launch(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
             )
+        }.onFailure {
+            pendingInstall = null
+            state = UpdateState.Failed("无法打开安装权限设置：${it.message ?: "未知错误"}")
         }
+    }
+
+    fun onDownloaded(file: File, info: ReleaseInfo) {
+        state = UpdateState.Ready(file, info)
+        // 已有安装权限则直接调起安装；否则等用户点「安装」时引导开启
+        if (canInstallApk()) launchInstall(file)
     }
 
     fun check() {
@@ -110,23 +155,25 @@ fun UpdateDialog(onDismiss: () -> Unit) {
     }
 
     fun download(info: ReleaseInfo) {
-        state = UpdateState.Downloading(0, info.apkSize)
+        val dest = apkFile(info)
+        // 上次下完且校验通过的包直接装，不重复下载
+        if (UpdateChecker.isIntact(dest, info)) {
+            onDownloaded(dest, info)
+            return
+        }
+        state = UpdateState.Downloading(0, info.apkSize, viaMirror = false)
         scope.launch {
-            val dest = apkFile(info)
             val result = withContext(Dispatchers.IO) {
+                val ctx = coroutineContext
                 runCatching {
-                    UpdateChecker.download(info.apkUrl, dest) { read, total ->
-                        state = UpdateState.Downloading(read, total)
+                    UpdateChecker.download(info, dest, isCancelled = { !ctx.isActive }) { read, total, mirror ->
+                        state = UpdateState.Downloading(read, total, mirror)
                     }
                     dest
                 }
             }
             result.fold(
-                onSuccess = { file ->
-                    state = UpdateState.Ready(file, info)
-                    // 已有安装权限则直接调起安装；否则等用户点「安装」时引导开启
-                    if (canInstallApk()) launchInstall(file)
-                },
+                onSuccess = { onDownloaded(it, info) },
                 onFailure = { state = UpdateState.Failed(it.message ?: "下载失败，请稍后重试") },
             )
         }
@@ -197,6 +244,14 @@ fun UpdateDialog(onDismiss: () -> Unit) {
                             style = MaterialTheme.typography.labelSmall,
                             modifier = Modifier.padding(top = 6.dp),
                         )
+                        // 直连 GitHub 过慢时自动换国内加速镜像，下完按 GitHub 给的 sha256 校验
+                        Text(
+                            if (s.viaMirror) "GitHub 直连过慢，已切换加速镜像（下载后校验 sha256）"
+                            else "正在从 GitHub 下载…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
                     }
 
                     is UpdateState.Ready -> Text(
@@ -222,7 +277,7 @@ fun UpdateDialog(onDismiss: () -> Unit) {
                 is UpdateState.Available -> TextButton(onClick = { download(s.info) }) { Text("下载并安装") }
                 is UpdateState.Downloading -> TextButton(onClick = {}, enabled = false) { Text("下载中…") }
                 is UpdateState.Ready -> TextButton(onClick = {
-                    if (canInstallApk()) launchInstall(s.file) else openInstallPermission()
+                    if (canInstallApk()) launchInstall(s.file) else openInstallPermission(s.file)
                 }) { Text("安装") }
                 is UpdateState.Checking, is UpdateState.Latest -> {}
             }

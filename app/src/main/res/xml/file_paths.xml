@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <!-- 更新 APK 下载目录（app 私有外部存储，免存储权限） -->
-    <external-files-path name="updates" path="updates/" />
+    <!-- 更新 APK 下载目录：内部 cache（免存储权限，系统安装器读取最稳） -->
+    <cache-path name="updates" path="updates/" />
+    <!-- 兼容旧版本下到外部私有目录的安装包 -->
+    <external-files-path name="updates_ext" path="updates/" />
 </paths>
