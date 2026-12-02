@@ -52,6 +52,8 @@ object ReaderHtml {
         val css = "<style>" +
             ":root{--rbg:${palette.bgCss};--rfg:${palette.fgCss};--rfont:${fontStack};}" +
             "html{background:var(--rbg) !important;}" +
+            "html.__rdhide{visibility:hidden !important;}" +
+            "html.__rdpin{overflow-anchor:none !important;}" +
             "body{background:transparent !important;background-color:transparent !important;" +
             "color:var(--rfg) !important;font-family:var(--rfont) !important;" +
             "line-height:1.75 !important;margin:0 !important;padding:0.6em 0.9em !important;}" +
@@ -62,31 +64,55 @@ object ReaderHtml {
 
         val js = ("<script>(function(){" +
             "var TA=${anchorLit},TR=${"%.6f".format(ratio)};" +
-            "var t=null,tries=0,stable=0,prevH=-1;" +
+            "var root=document.documentElement,prevH=-1,user=false,applied=false,lastY=-1;" +
             "function docH(){var d=document.documentElement,b=document.body;return Math.max(d?d.scrollHeight:0,b?b.scrollHeight:0);}" +
             "function maxScroll(){var m=docH()-window.innerHeight;return m>0?m:0;}" +
             "function apply(){" +
             "if(TA){var el=document.getElementById(TA);if(!el){var nl=document.getElementsByName(TA);if(nl&&nl.length)el=nl[0];}" +
-            "if(el){var y=el.getBoundingClientRect().top+(window.pageYOffset||0)-10;window.scrollTo(0,y>0?y:0);return;}}" +
-            "var m=maxScroll();if(m>0)window.scrollTo(0,TR*m);}" +
-            "function stop(){if(t){clearInterval(t);t=null;}}" +
-            "document.addEventListener('touchstart',stop,{passive:true,once:true});" +
-            // WebView 上 head 脚本先于 body 解析执行：body 为空时高度恒等于视口（m=0 恒“稳定”），
-            // 不能据此停轮询——须等 body 有内容（真短章）或 m>0 后再判定稳定
-            "t=setInterval(function(){var h=docH();if(h===prevH){stable++;}else{stable=0;prevH=h;}" +
-            "apply();tries++;var ready=!!(document.body&&document.body.firstChild);" +
-            "if((stable>=8&&(ready||maxScroll()>0))||tries>80){apply();stop();}},150);" +
+            "if(el){var y=el.getBoundingClientRect().top+(window.pageYOffset||0)-10;window.scrollTo(0,y>0?y:0);applied=true;lastY=window.pageYOffset||0;return;}}" +
+            "var m=maxScroll();if(m>0)window.scrollTo(0,TR*m);applied=true;lastY=window.pageYOffset||0;}" +
+            // 带恢复位置/锚点时先隐藏正文：图片、外链样式会让 load 晚于首帧，
+            // 不隐藏会先闪一下章首（或尚未定位的内容）再跳到目标位置
+            // 注意：这里注入的 JS 不能带反斜杠（loadDataWithBaseURL 会把它吃掉），类名增删一律用 classList
+            "var TGT=!!(TA||TR>0.001),PIN=TGT;" +
+            "if(PIN)root.classList.add('__rdhide');" +
+            // 定位期间关掉滚动锚定：高度变化只由下面的逐帧定位贴到目标位置，
+            // 否则锚定自己补一次会产生“不是我们做的滚动”，被误判成用户接管
+            "root.classList.add('__rdpin');" +
+            "function reveal(){if(!PIN)return;PIN=false;root.classList.remove('__rdhide');}" +
+            "function unpin(){root.classList.remove('__rdpin');}" +
+            "function settle(){apply();reveal();}" +
+            // 用户接管后彻底停手，之后 load/resize 也不再拽回。只在还没定位过时补定位——
+            // 已经被用户（或接续过来的滑动）滚开的位置不能再拽回目标位置；隐藏中的正文一定要放出来
+            "function took(){if(user)return;user=true;unpin();if(!applied)apply();reveal();}" +
+            "document.addEventListener('DOMContentLoaded',function(){if(!user)settle();});" +
+            "['touchstart','touchmove','wheel','keydown'].forEach(function(ev){document.addEventListener(ev,took,{passive:true,once:true});});" +
+            // 不是我们做的滚动同样算用户接管：切章后立刻跟进的那下滑动开始在上一个页面上，新页面收不到 touchstart
+            "window.addEventListener('scroll',function(){if(!user&&applied&&Math.abs((window.pageYOffset||0)-lastY)>2)took();},{passive:true});" +
+            // 定位循环：只在内容高度变化时重新贴到目标位置（图片/字体迟到会改变章尾位置），
+            // 高度不变的那几帧绝不碰滚动——切章后立刻跟进的滑动可能收不到 touchstart，
+            // 只能靠“页面发生了不是我们做的滚动”识别，逐帧硬贴会让它根本滚不动
+            "var t0=performance.now(),hChg=t0;" +
+            "function loop(){if(user)return;var n=performance.now(),h=docH();" +
+            "if(!applied||(TGT&&h!==prevH))apply();" +
+            "if(h!==prevH){prevH=h;hChg=n;}" +
+            "var ready=!!(document.body&&document.body.firstChild);" +
+            // DOMContentLoaded 迟迟不来（如正文脚本卡住）时兜底显示，避免一直空白
+            "if(PIN&&ready&&n-t0>500)reveal();" +
+            // WebView 上 head 脚本先于 body 解析执行：body 为空时高度恒等于视口，须等 body 有内容（真短章）或可滚动后再判稳定
+            "if(!((n-hChg>=1200&&(ready||maxScroll()>0))||n-t0>12000)){requestAnimationFrame(loop);return;}" +
+            "unpin();}" +
+            "requestAnimationFrame(loop);" +
             "var lastSent=-1;" +
             "function report(){var m=maxScroll();var y=window.pageYOffset||document.documentElement.scrollTop||0;" +
             "var r=m>0?(y/m):1;if(r<0)r=0;if(r>1)r=1;" +
             "if(Math.abs(r-lastSent)>0.006){lastSent=r;try{window.__AndroidReader.onScroll(r);}catch(e){}}}" +
             "window.addEventListener('scroll',report,{passive:true});" +
-            // WebView 上 head 内脚本执行时 body 可能尚未布局，轮询会提前判定“稳定”而停，
-            // load 时再补一次定位（覆盖恢复到章尾的场景）
-            "window.addEventListener('load',function(){apply();report();});" +
-            "window.addEventListener('resize',function(){apply();});" +
+            // load/resize 时再补一次定位（覆盖图片迟到、高度变化后尚未稳定的情况）；从章首打开的没有目标位置，不碰
+            "window.addEventListener('load',function(){if(!user&&TGT)apply();report();});" +
+            "window.addEventListener('resize',function(){if(!user&&TGT)apply();});" +
             "window.__rd={" +
-            "page:function(d){window.scrollBy(0,Math.round(window.innerHeight*0.88*d));}," +
+            "page:function(d){took();window.scrollBy(0,Math.round(window.innerHeight*0.88*d));}," +
             "theme:function(bg,fg,f){var s=document.documentElement.style;s.setProperty('--rbg',bg);s.setProperty('--rfg',fg);s.setProperty('--rfont',f);}," +
             "anchor:function(a){TA=a;apply();}};" +
             // 章底/章顶继续滑动 → 回调原生切章（touch 手势内只触发一次，抬手后执行，800ms 节流）

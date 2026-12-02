@@ -91,7 +91,9 @@ body.nochrome #toolbar,body.nochrome #bottombar{display:none}
 .txthost{display:block}
 
 /* 漫画长条 */
-#strip{margin:0 auto;min-height:100%}
+/* overflow-anchor:none：若跑在 Chromium 系内核（非 Safari）里，滚动锚定会在回填上一章时自动补偿一次，
+   prependBehind 又手动补一次 → 双重补偿、视口跳过一整章；Safari 不做锚定，忽略此属性 */
+#strip{margin:0 auto;min-height:100%;overflow-anchor:none}
 #strip .ch{width:100%}
 #strip img{display:block;width:100%;height:auto;margin:0;padding:0;border:0;
   user-select:none;-webkit-touch-callout:none}

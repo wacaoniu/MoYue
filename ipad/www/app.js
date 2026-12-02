@@ -12,7 +12,7 @@ const { STORE_BOOKS, STORE_COVERS } = MoYue;
 const $ = id => document.getElementById(id);
 const stage = () => $('stage');
 
-const APP_VERSION = '2.7';   // 与 GitHub Release tag 同步（v2.7）
+const APP_VERSION = '2.8';   // 与 GitHub Release tag 同步（v2.8）
 const RELEASES_API = 'https://api.github.com/repos/wacaoniu/MoYue/releases/latest';
 
 const THEMES = [["#FDFDFB", "#1B1D22"], ["#F6EFDD", "#57493A"], ["#CCE6CF", "#2C3A2E"], ["#101014", "#B8BCC6"]];
@@ -357,7 +357,7 @@ async function openBook(id) {
 }
 function backToLib() {
   saveProgressNow();
-  clearInterval(restoreTimer); restoreTimer = null;
+  clearRestore();
   releaseWakeLock(); revokeEager();
   if (pdfDoc) { try { pdfDoc.destroy(); } catch (e) {} pdfDoc = null; }
   pdfRendered.clear(); textStyleEl = null;
@@ -614,24 +614,47 @@ async function mountTextChapter(container, idx) {
 }
 
 function initText() { loadTextChapter(curCh, ratio); }
+let restoreStops = [];
+/** 停掉位置恢复轮询并摘掉“用户接管”监听（换章 / 用户接管 / 离开阅读器时调用） */
+function clearRestore() {
+  clearInterval(restoreTimer); restoreTimer = null;
+  for (const [target, ev, fn] of restoreStops) target.removeEventListener(ev, fn);
+  restoreStops = [];
+}
+/** 用户一碰滚动区就停手：触摸/滚轮/按键之后不再把位置拽回 */
+function stopRestoreOnInput() {
+  restoreStops = [['stage', 'touchstart'], ['stage', 'wheel'], ['document', 'keydown']].map(([where, ev]) => {
+    const target = where === 'stage' ? stage() : document;
+    const fn = () => clearRestore();
+    target.addEventListener(ev, fn, { passive: true });
+    return [target, ev, fn];
+  });
+}
 async function loadTextChapter(idx, restore, anchor) {
   curCh = idx; ratio = restore || 0;
   const item = meta.spine[idx];
   $('rChapter').textContent = (meta.toc.find(t => t.spineIndex === idx) || {}).title || `第 ${idx + 1}/${meta.spine.length} 节`;
   setSlider(idx);
-  clearInterval(restoreTimer); restoreTimer = null;
+  clearRestore();
   const { shadow } = await mountTextChapter($('textwrap'), idx);
   const st = stage(); st.scrollTop = 0;
-  if (anchor) scrollToAnchorIn(shadow, anchor);
-  let tries = 0;
-  restoreTimer = setInterval(() => { // 图片加载会变高，轮询修正几次
+  const place = () => {
+    if (anchor) { scrollToAnchorIn(shadow, anchor); return; }
     const max = st.scrollHeight - st.clientHeight;
-    if (max > 0 && !anchor) st.scrollTop = ratio * max;
-    if (anchor && tries === 3) scrollToAnchorIn(shadow, anchor);
-    if (++tries > 40) { clearInterval(restoreTimer); restoreTimer = null; }
+    if (max > 0) st.scrollTop = ratio * max;
+  };
+  place(); // 挂载后立刻定位：等轮询的第一次（150ms 后）会先露出章首再跳走
+  let tries = 0, stable = 0, lastH = st.scrollHeight;
+  restoreTimer = setInterval(() => { // 图片加载会变高，轮询修正；高度稳定就停，用户接管由 clearRestore 停
+    place();
+    const h = st.scrollHeight;
+    stable = h === lastH ? stable + 1 : 0; lastH = h;
+    if (stable >= 8 || ++tries > 40) clearRestore();
   }, 150);
+  stopRestoreOnInput();
 }
-function prevCh() { if (curCh > 0) { saveProgressNow(); loadTextChapter(curCh - 1, 0); } }
+/** toEnd=true：从章顶往回滑过来时落到上一章的章尾（连续阅读的位置）；按钮/按键仍从章首开 */
+function prevCh(toEnd) { if (curCh > 0) { saveProgressNow(); loadTextChapter(curCh - 1, toEnd === true ? 1 : 0); } }
 function nextCh() { if (curCh < meta.spine.length - 1) { saveProgressNow(); loadTextChapter(curCh + 1, 0); } }
 
 /* ══════════ 漫画长条 ══════════ */
@@ -715,13 +738,19 @@ async function loadComicFrom(idx, restore) {
   stage().scrollTop = 0;
   stage().dispatchEvent(new Event('scroll'));
   if (restore > 0 && restore < 1) {
-    let tries = 0;
+    let tries = 0, stable = 0, lastH = -1;
+    const stop = () => { clearInterval(t); stage().removeEventListener('touchstart', stop); stage().removeEventListener('wheel', stop); };
     const t = setInterval(() => {
-      if (my !== stripToken) { clearInterval(t); return; }
+      if (my !== stripToken || ++tries > 40) { stop(); return; }
+      // 按进入时那一章算，且带上它自身的偏移：它上面可能已经回填了上一章
       const ch = strip.querySelector(`[data-ch="${idx}"]`);
-      if (ch) { const m = ch.offsetHeight - stage().clientHeight; if (m > 0) stage().scrollTop = restore * m; }
-      if (++tries > 40) clearInterval(t);
+      if (ch) { const m = ch.offsetHeight - stage().clientHeight; if (m > 0) stage().scrollTop = ch.offsetTop + restore * m; }
+      const h = strip.offsetHeight;
+      stable = h === lastH ? stable + 1 : 0; lastH = h;
+      if (stable >= 8) stop(); // 高度稳定就停；用户一碰也停，不能在阅读时把滚动拽回
     }, 150);
+    stage().addEventListener('touchstart', stop, { passive: true });
+    stage().addEventListener('wheel', stop, { passive: true });
   }
   updateComicUI();
   preloadAhead();
@@ -744,15 +773,38 @@ async function preloadAhead() {
   }
   updateComicUI();
 }
+let prepending = false;
+/** 回填章先请求靠近视口的尾部图片：整章按文档顺序一起请求时，尾部的排在最后才出图，往回滑到章界会先看到空白 */
+function tailImagesFirst(d, budget) {
+  const imgs = [...d.querySelectorAll('img')];
+  if (imgs.length < 2) return;
+  const w = $('strip').clientWidth || 800;
+  let acc = 0, keepFrom = 0;
+  for (let i = imgs.length - 1; i >= 0; i--) {
+    if (acc >= budget) { keepFrom = i + 1; break; }
+    const ar = /([\d.]+)\s*\/\s*([\d.]+)/.exec(imgs[i].style.aspectRatio || '');
+    acc += ar ? w * +ar[2] / +ar[1] : budget; // 没有宽高比就不再往前数
+  }
+  const head = imgs.slice(0, keepFrom);
+  for (const im of head) { im.dataset.deferSrc = im.getAttribute('src'); im.removeAttribute('src'); }
+  setTimeout(() => { for (const im of head) { if (im.dataset.deferSrc) { im.setAttribute('src', im.dataset.deferSrc); delete im.dataset.deferSrc; } } }, 500);
+}
 async function prependBehind() {
-  if (curCh - appFrom >= 6 || appFrom <= 0) return;
-  appFrom--;
+  // 一次只回填一章：await 期间滚动回调还会连着触发，并发回填会乱序插入
+  if (prepending || curCh - appFrom >= 6 || appFrom <= 0) return;
+  prepending = true;
   const my = stripToken;
-  const st = stage(), h1 = $('strip').offsetHeight;
-  const d = await chapterDiv(appFrom);
-  if (my !== stripToken) return;
-  $('strip').insertBefore(d, $('strip').firstChild);
-  st.scrollTop += $('strip').offsetHeight - h1;
+  const st = stage(), strip = $('strip');
+  appFrom--;
+  try {
+    const d = await chapterDiv(appFrom);
+    if (my !== stripToken) return;
+    const h1 = strip.offsetHeight; // 插入前再量：await 期间别的追加/回填可能已经改了高度
+    tailImagesFirst(d, st.clientHeight * 3);
+    strip.insertBefore(d, strip.firstChild);
+    st.scrollTop += strip.offsetHeight - h1;
+    st.dispatchEvent(new Event('scroll')); // 重新评估前瞻：仍离顶不远就接着回填
+  } finally { prepending = false; }
 }
 function updateComicUI() {
   if (meta.pages && meta.pages.length) {
@@ -939,7 +991,8 @@ stage().addEventListener('scroll', () => {
     saveProgress();
     const bottom = strip.offsetHeight - st.clientHeight - st.scrollTop;
     if (bottom < st.clientHeight * 3) preloadAhead();
-    if (st.scrollTop <= 4) prependBehind();
+    // 向上也留 3 屏前瞻（与向下对称）：等撞到最顶再回填，用户得先停在章界等上一章冒出来
+    if (st.scrollTop < st.clientHeight * 3) prependBehind();
     return;
   }
   if (meta.mode === 'pdf' && pdfDoc) {
@@ -967,7 +1020,7 @@ function pageStep(dir) {
   if (meta.mode === 'text') {
     const max = st.scrollHeight - st.clientHeight;
     if (dir > 0 && st.scrollTop >= max - 2 && curCh < meta.spine.length - 1) { nextCh(); return; }  // 章末右点 → 下一章
-    if (dir < 0 && st.scrollTop <= 2 && curCh > 0) { prevCh(); return; }                             // 章首左点 → 上一章
+    if (dir < 0 && st.scrollTop <= 2 && curCh > 0) { prevCh(true); return; }                        // 章首左点 → 上一章章尾
   }
   st.scrollBy({ top: dir * st.clientHeight * 0.88, behavior: 'smooth' });
 }
@@ -1004,7 +1057,7 @@ function edgeCommit(dir) {
   if (now - edgeLock < 800) { edgePending = 0; return; }
   edgeLock = now; edgePending = 0;
   if (dir > 0 && curCh < meta.spine.length - 1) nextCh();
-  else if (dir < 0 && curCh > 0) prevCh();
+  else if (dir < 0 && curCh > 0) prevCh(true); // 章顶继续下拉 → 上一章章尾（接续阅读的位置）
 }
 stage().addEventListener('touchstart', e => {
   const st = stage();
@@ -1030,7 +1083,7 @@ stage().addEventListener('wheel', e => {
   const st = stage(), now = Date.now();
   if (now - edgeLock < 800) return;
   if (e.deltaY > 0 && st.scrollTop >= st.scrollHeight - st.clientHeight - 4) { edgeLock = now; nextCh(); }
-  else if (e.deltaY < 0 && st.scrollTop <= 4) { edgeLock = now; prevCh(); }
+  else if (e.deltaY < 0 && st.scrollTop <= 4) { edgeLock = now; prevCh(true); }
 }, { passive: true });
 
 /* ══════════ 键盘（桌面测试用） ══════════ */

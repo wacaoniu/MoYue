@@ -178,8 +178,16 @@ object ComicSupport {
      * - WebView 原生双指缩放（不锁缩放），不用点开图片
      * - 滚动接近底部/顶部时通过 JS 桥请求 Kotlin 追加下一章/回填上一章，实现无缝连续阅读
      * - restoreRatio 恢复章内位置；targetPage >= 0 时恢复到精确页码（pdf/cbz 页级导航）
+     *
+     * @param anchorCh 进入时所在的章节号：restoreRatio 是相对这一章算的（回填了上一章后它不再是最上面的子节点）
      */
-    fun shellHtml(palette: ReaderPalette, restoreRatio: Double, targetPage: Int = -1, seam: Int = 1): String {
+    fun shellHtml(
+        palette: ReaderPalette,
+        restoreRatio: Double,
+        targetPage: Int = -1,
+        seam: Int = 1,
+        anchorCh: Int = -1,
+    ): String {
         val seamCss = when (seam) {
             0 -> "gap:0;"
             2 -> "gap:10px;"
@@ -191,7 +199,10 @@ object ComicSupport {
 <style>
 :root{--rbg:${palette.bgCss};--rfg:${palette.fgCss};}
 html,body{margin:0;padding:0;background:var(--rbg) !important;}
-#strip{width:100%;}
+#strip{width:100%;overflow-anchor:none;}
+/* overflow-anchor:none 必须保留：回填上一章时 Chromium 的滚动锚定会自动补偿一次，
+   prepend 里又手动 scrollBy 补偿一次 → 双重补偿、视口跳过一整章。
+   锚定只在最顶部不生效，所以“撞顶才回填”的旧逻辑没暴露这个问题 */
 #strip img{display:block;width:100%;height:auto;margin:0;padding:0;border:0;}
 #strip .pair{display:flex;width:100%;$seamCss}
 #strip .pair img{width:50%;}
@@ -208,6 +219,7 @@ html,body{margin:0;padding:0;background:var(--rbg) !important;}
 var A=window.__AndroidComic;
 var TR=${"%.6f".format(restoreRatio)};
 var TP=$targetPage;
+var AC=$anchorCh;
 var strip=document.getElementById('strip');
 var t=null,tries=0,stable=0,prevH=-1;
 function stop(){if(t){clearInterval(t);t=null;}}
@@ -217,23 +229,25 @@ function gotoPage(n){
   if(!el){var els=strip.querySelectorAll('[data-pg]');if(els.length){el=els[els.length-1];}}
   if(el){var y=el.getBoundingClientRect().top+(window.pageYOffset||0)-2;window.scrollTo(0,y>0?y:0);}
 }
+// 位置按进入时那一章算（不能取第一个子节点：它上面可能已经回填了上一章）
+function restoreRatio(){
+  var a=AC>=0?strip.querySelector('[data-ch="'+AC+'"]'):null;if(!a)return;
+  var m=a.offsetHeight-window.innerHeight;if(m<=0)return;
+  window.scrollTo(0,a.getBoundingClientRect().top+(window.pageYOffset||0)+TR*m);
+}
 t=setInterval(function(){
   var h=strip.offsetHeight;
   try{A.onMetric(document.documentElement.scrollHeight,window.innerHeight,strip.children.length,strip.querySelectorAll('.pair').length);}catch(e){}
   if(h===prevH){stable++;}else{stable=0;prevH=h;}
   if(TP>=0){
     gotoPage(TP);
-  } else if(TR>0&&TR<1&&strip.children.length>0){
-    var m=strip.children[0].offsetHeight-window.innerHeight;
-    if(m>0)window.scrollTo(0,TR*m);
+  } else if(TR>0&&TR<1){
+    restoreRatio();
   }
   tries++;
   if(stable>=5||tries>80){
     if(TP>=0){gotoPage(TP);}
-    else if(TR>0&&TR<1&&strip.children.length>0){
-      var m2=strip.children[0].offsetHeight-window.innerHeight;
-      if(m2>0)window.scrollTo(0,TR*m2);
-    }
+    else if(TR>0&&TR<1){restoreRatio();}
     stop();
   }
 },150);
@@ -255,6 +269,11 @@ window.__comic={
     var h1=strip.offsetHeight;
     strip.insertBefore(d,strip.firstChild);
     window.scrollBy(0,strip.offsetHeight-h1);
+    // 回填章靠近视口的尾部图片立即加载：懒加载要等进入范围才开始取图+解码，
+    // 向下滑到章界前有充足时间出图，向上回填则一插入就在视口边上
+    var imgs=d.querySelectorAll('img'),acc=0;
+    for(var i=imgs.length-1;i>=0&&acc<window.innerHeight*3;i--){acc+=imgs[i].getBoundingClientRect().height;imgs[i].loading='eager';}
+    try{A.onPrepended();}catch(e){}
     setTimeout(report,0);
     setTimeout(report,220);
   },
@@ -314,7 +333,8 @@ function report(){
   }
   var bottom=Math.max(0,(document.documentElement.scrollHeight||0)-window.innerHeight-(window.pageYOffset||0));
   if(bottom<window.innerHeight*3.0){try{A.onNearEnd();}catch(e){}}
-  if((window.pageYOffset||0)<=4){try{A.onReachTop();}catch(e){}}
+  // 向上也留 3 屏前瞻（与向下对称）：等撞到最顶再回填，用户得先停在章界等上一章冒出来
+  if((window.pageYOffset||0)<window.innerHeight*3.0){try{A.onReachTop();}catch(e){}}
 }
 function scheduleReport(){if(ra)return;ra=setTimeout(function(){ra=0;report();},80);}
 window.addEventListener('scroll',scheduleReport,{passive:true});

@@ -72,7 +72,9 @@ button{font-family:inherit;cursor:pointer}
 #tframe{width:100%;height:100%;border:0;background:transparent;display:block}
 
 /* 漫画长条 */
-#strip{margin:0 auto;min-height:100%}
+/* overflow-anchor:none：Chromium 系内核的滚动锚定会在回填上一章时自动补偿一次，
+   prependBehind 又手动补一次 → 双重补偿、视口跳过一整章；Safari 不做锚定，忽略此属性 */
+#strip{margin:0 auto;min-height:100%;overflow-anchor:none}
 #strip .ch{width:100%}
 #strip img{display:block;width:100%;height:auto;margin:0;padding:0;border:0}
 #strip .split-half{width:100%;overflow:hidden}
@@ -453,7 +455,7 @@ async function openBook(id){
 }
 function backToLib(){
   saveProgressNow();
-  if(iframeRetry) clearInterval(iframeRetry);
+  stopTextRestore();
   $('reader').classList.add('hidden'); $('library').classList.remove('hidden');
   $('setPop').classList.add('hidden'); closeToc();
   loadLib();
@@ -562,24 +564,38 @@ function togglePop(id){ $(id).classList.toggle('hidden'); }
 
 /* ══ 文本模式 ══ */
 function initText(){ loadTextChapter(curCh, ratio); }
+/** 停掉文本位置恢复轮询并摘掉“用户接管”监听（换章 / 用户接管 / 离开阅读器时调用） */
+function stopTextRestore(){
+  if(iframeRetry) clearInterval(iframeRetry); iframeRetry=null;
+  const d=$('tframe').contentDocument;
+  if(d){ d.removeEventListener('touchstart',stopTextRestore); d.removeEventListener('wheel',stopTextRestore); d.removeEventListener('keydown',stopTextRestore); }
+}
 function loadTextChapter(idx, restore){
   curCh=idx; ratio=restore;
   const item=meta.spine[idx];
   $('rChapter').textContent=(meta.toc.find(t=>t.spineIndex===idx)||{}).title||`第 ${idx+1}/${meta.spine.length} 节`;
   setSlider(idx);
   const fr=$('tframe');
-  if(iframeRetry) clearInterval(iframeRetry);
+  stopTextRestore();
   fr.onload=()=>{
     injectIframeCss();
     const doc=fr.contentDocument;
-    // 位置恢复（图片加载会变高，轮询几次）
-    let tries=0;
-    iframeRetry=setInterval(()=>{
-      const d=fr.contentDocument; if(!d||!d.body) return;
+    // 位置恢复：先定一次，再按图片加载变高轮询修正；高度稳定或用户一碰就停
+    let tries=0, stable=0, lastH=-1;
+    const place=()=>{const d=fr.contentDocument; if(!d||!d.body) return;
       const m=d.documentElement.scrollHeight-fr.clientHeight;
-      if(m>0) fr.contentWindow.scrollTo(0, restore*m);
-      if(++tries>40) clearInterval(iframeRetry);
+      if(m>0) fr.contentWindow.scrollTo(0, restore*m);};
+    place();
+    iframeRetry=setInterval(()=>{
+      place();
+      const d=fr.contentDocument; const h=d?d.documentElement.scrollHeight:0;
+      stable=h===lastH?stable+1:0; lastH=h;
+      if(stable>=8||++tries>40) stopTextRestore();
     },150);
+    // 用户接管：触摸/滚轮/按键之后不再把位置拽回（原先切章后约 6 秒内每 150ms 拉回一次，切完章立刻滑会被反复拽回去）
+    doc.addEventListener('touchstart',stopTextRestore,{passive:true});
+    doc.addEventListener('wheel',stopTextRestore,{passive:true});
+    doc.addEventListener('keydown',stopTextRestore);
     fr.contentWindow.addEventListener('scroll',()=>{
       const d=fr.contentDocument; if(!d) return;
       const m=d.documentElement.scrollHeight-fr.clientHeight;
@@ -591,7 +607,7 @@ function loadTextChapter(idx, restore){
     const atBot=()=>{const d=fr.contentDocument;if(!d)return false;return fr.contentWindow.scrollY>=d.documentElement.scrollHeight-fr.clientHeight-4;};
     const atTop=()=>fr.contentWindow.scrollY<=4;
     const edge=(d)=>{const n=Date.now();if(n-eLock<800)return;eLock=n;ePending=0;
-      if(d>0)nextCh();else prevCh();};
+      if(d>0)nextCh();else prevCh(true);};
     doc.addEventListener('wheel',e=>{if(e.deltaY>0&&atBot())edge(1);else if(e.deltaY<0&&atTop())edge(-1);},{passive:true});
     doc.addEventListener('touchstart',e=>{eY0=e.touches[0].clientY;eB0=atBot();eP0=atTop();eFired=false;ePending=0;},{passive:true});
     doc.addEventListener('touchmove',e=>{if(eFired)return;
@@ -602,7 +618,8 @@ function loadTextChapter(idx, restore){
   };
   fr.src=`/b/${meta.id}/f/${item.href}`;
 }
-function prevCh(){ if(curCh>0){saveProgressNow();loadTextChapter(curCh-1,0);} }
+/** toEnd=true：从章顶往回滚/滑过来时落到上一章的章尾（连续阅读的位置）；按钮/按键仍从章首开 */
+function prevCh(toEnd){ if(curCh>0){saveProgressNow();loadTextChapter(curCh-1,toEnd===true?1:0);} }
 function nextCh(){ if(curCh<meta.spine.length-1){saveProgressNow();loadTextChapter(curCh+1,0);} }
 
 /* ══ 漫画长条 ══ */
@@ -629,13 +646,21 @@ async function loadComicFrom(idx, restore){
   const d=await chapterDiv(idx);
   strip.appendChild(d);
   $('stage').scrollTop=0;
+  $('stage').dispatchEvent(new Event('scroll')); // 主动上报一次：更新当前章并评估前瞻（离顶/底近时立刻回填/追加）
   if(restore>0&&restore<1){
-    let tries=0; const t=setInterval(()=>{
+    let tries=0, stable=0, lastH=-1;
+    const stop=()=>{clearInterval(t); $('stage').removeEventListener('touchstart',stop); $('stage').removeEventListener('wheel',stop);};
+    const t=setInterval(()=>{
+      if(++tries>40){stop();return;}
+      // 按进入时那一章算，并带上它自身的偏移：它上面可能已经回填了上一章
       const ch=strip.querySelector(`[data-ch="${idx}"]`);
       if(ch){const m=ch.offsetHeight-$('stage').clientHeight;
-        if(m>0)$('stage').scrollTop=restore*m;}
-      if(++tries>40) clearInterval(t);
+        if(m>0)$('stage').scrollTop=ch.offsetTop+restore*m;}
+      const h=strip.offsetHeight; stable=h===lastH?stable+1:0; lastH=h;
+      if(stable>=8) stop(); // 高度稳定就停；用户一碰也停，不能在阅读时把滚动拽回
     },150);
+    $('stage').addEventListener('touchstart',stop,{passive:true});
+    $('stage').addEventListener('wheel',stop,{passive:true});
   }
   updateComicUI();
   preloadAhead();
@@ -659,13 +684,20 @@ async function preloadAhead(){
   }
   updateComicUI();
 }
+let prepending=false;
 async function prependBehind(){
-  if(curCh-appFrom>=6 || appFrom<=0) return;
+  // 一次只回填一章：await 期间滚动回调还会连着触发，并发回填会乱序插入
+  if(prepending || curCh-appFrom>=6 || appFrom<=0) return;
+  prepending=true;
+  const stage=$('stage'), strip=$('strip');
   appFrom--;
-  const stage=$('stage'), h1=$('strip').offsetHeight;
-  const d=await chapterDiv(appFrom);
-  $('strip').insertBefore(d, $('strip').firstChild);
-  stage.scrollTop += $('strip').offsetHeight-h1;
+  try{
+    const d=await chapterDiv(appFrom);
+    const h1=strip.offsetHeight; // 插入前再量：await 期间别的追加/回填可能已经改了高度
+    strip.insertBefore(d, strip.firstChild);
+    stage.scrollTop += strip.offsetHeight-h1;
+    stage.dispatchEvent(new Event('scroll')); // 重新评估前瞻：仍离顶不远就接着回填
+  } finally { prepending=false; }
 }
 function updateComicUI(){
   if(meta.pages&&meta.pages.length){
@@ -699,7 +731,8 @@ $('stage').addEventListener('scroll',()=>{
   saveProgress();
   const bottom=strip.offsetHeight-st.clientHeight-st.scrollTop;
   if(bottom<st.clientHeight*3) preloadAhead();
-  if(st.scrollTop<=4) prependBehind();
+  // 向上也留 3 屏前瞻（与向下对称）：等撞到最顶再回填，用户得先停在章界等上一章冒出来
+  if(st.scrollTop<st.clientHeight*3) prependBehind();
 });
 function jumpTo(idx){
   if(meta.mode==='text') loadTextChapter(idx,0);

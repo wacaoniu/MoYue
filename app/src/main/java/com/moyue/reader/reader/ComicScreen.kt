@@ -87,6 +87,7 @@ import com.moyue.reader.data.BookMeta
 import com.moyue.reader.data.BookRepository
 import com.moyue.reader.data.ReaderPrefs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -109,6 +110,7 @@ private class ComicBridge(
     private val pageCb: (Int) -> Unit,
     private val nearEndCb: () -> Unit,
     private val reachTopCb: () -> Unit,
+    private val prependedCb: () -> Unit,
 ) {
     private val handler = Handler(Looper.getMainLooper())
 
@@ -130,6 +132,12 @@ private class ComicBridge(
     @JavascriptInterface
     fun onReachTop() {
         handler.post(reachTopCb)
+    }
+
+    /** 回填已插入页面（eval 是异步执行的，原生侧要等这一下才算真正完成） */
+    @JavascriptInterface
+    fun onPrepended() {
+        handler.post(prependedCb)
     }
 }
 
@@ -163,6 +171,9 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
     var curPage by remember(b.id) { mutableIntStateOf(if (b.page >= 0) b.page else -1) }
     var appendedFrom by remember(b.id) { mutableIntStateOf(-1) }
     var appendedTo by remember(b.id) { mutableIntStateOf(-1) }
+    var prepending by remember(b.id) { mutableStateOf(false) }
+    var prependTicket by remember(b.id) { mutableIntStateOf(0) }
+    var stripGen by remember(b.id) { mutableIntStateOf(0) }
     var flat by remember(b.id) { mutableStateOf<FlatEpub?>(null) }
     var tailAdded by remember(b.id) { mutableStateOf(false) }
     var overlay by remember { mutableStateOf(false) }
@@ -177,6 +188,7 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
     // 给 JS 桥用的可刷新回调（避免工厂闭包过期）
     val nearEndAction = remember { mutableStateOf<(() -> Unit)?>(null) }
     val reachTopAction = remember { mutableStateOf<(() -> Unit)?>(null) }
+    val prependedAction = remember { mutableStateOf<(() -> Unit)?>(null) }
     // PDF 页面按需渲染（shouldInterceptRequest 在后台线程调用）
     val pdfPageAction = remember { mutableStateOf<((Int) -> ByteArray?)?>(null) }
 
@@ -377,6 +389,9 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
         appendedFrom = clamped
         appendedTo = clamped
         tailAdded = false
+        // 长条代号：重建后在途的追加/回填作废，免得把旧上下文的章节塞进新长条
+        val gen = stripGen + 1
+        stripGen = gen
         val dir = repo.bookDir(b.id)
         scope.launch(Dispatchers.IO) {
             if (flat == null && mergeCfg > 0 && b.format == "epub" &&
@@ -385,10 +400,12 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
                 flat = buildFlat(dir)
             }
             val inner = chapterInner(dir, clamped)
-            val html = ComicSupport.shellHtml(ReaderPalettes.themes[themeIdx], rr, targetPage, seam)
+            val html = ComicSupport.shellHtml(ReaderPalettes.themes[themeIdx], rr, targetPage, seam, clamped)
                 .replace("<!--INIT-->", "<div data-ch=\"$clamped\">$inner</div>")
             withContext(Dispatchers.Main) {
-                web?.loadDataWithBaseURL("file://${dir.absolutePath}/", html, "text/html", "utf-8", null)
+                if (gen == stripGen) {
+                    web?.loadDataWithBaseURL("file://${dir.absolutePath}/", html, "text/html", "utf-8", null)
+                }
             }
         }
     }
@@ -423,25 +440,45 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
             return
         }
         appendedTo = next
+        val gen = stripGen
         val dir = repo.bookDir(b.id)
         scope.launch(Dispatchers.IO) {
             val payload = JSONObject.quote(chapterInner(dir, next))
             withContext(Dispatchers.Main) {
-                web?.eval("window.__comic&&window.__comic.append($next, $payload)")
+                if (gen == stripGen) {
+                    web?.eval("window.__comic&&window.__comic.append($next, $payload)")
+                }
             }
         }
     }
 
     fun prependPrev() {
+        // 一次只回填一章：构建期间滚动回调还会连着触发，不拦会一次把 3 章全塞进来。
+        // 落地后页面会再上报一次，仍在前瞻范围内就继续回填下一章
+        if (prepending) return
         if (curCh - appendedFrom >= 3) return // 向上最多回填 3 章
         val prev = appendedFrom - 1
         if (prev < 0) return
         appendedFrom = prev
+        prepending = true
+        val ticket = prependTicket + 1
+        prependTicket = ticket
+        val gen = stripGen
         val dir = repo.bookDir(b.id)
         scope.launch(Dispatchers.IO) {
             val payload = JSONObject.quote(chapterInner(dir, prev))
             withContext(Dispatchers.Main) {
+                if (gen != stripGen) {
+                    prepending = false
+                    return@withContext
+                }
+                // eval 是异步执行的：prepending 要等页面回 onPrepended 再清，
+                // 否则这段空档里的滚动上报会再发起一次回填
                 web?.eval("window.__comic&&window.__comic.prepend($prev, $payload)")
+                scope.launch {
+                    delay(2000)
+                    if (prependTicket == ticket) prepending = false // 页面没回 ack 的兜底
+                }
             }
         }
     }
@@ -480,6 +517,7 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
         }
         nearEndAction.value = { appendNext() }
         reachTopAction.value = { prependPrev() }
+        prependedAction.value = { prepending = false }
         pdfPageAction.value = { n ->
             if (b.format == "pdf") {
                 PdfSupport.renderPage(
@@ -605,6 +643,7 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
                             },
                             nearEndCb = { nearEndAction.value?.invoke() },
                             reachTopCb = { reachTopAction.value?.invoke() },
+                            prependedCb = { prependedAction.value?.invoke() },
                         ),
                         "__AndroidComic",
                     )
