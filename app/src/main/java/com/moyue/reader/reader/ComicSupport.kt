@@ -176,7 +176,9 @@ object ComicSupport {
      * 长条页面外壳。特点：
      * - 图片 width:100%、display:block、margin/padding 全 0 —— 图片之间零留白，连续滚动
      * - WebView 原生双指缩放（不锁缩放），不用点开图片
-     * - 滚动接近底部/顶部时通过 JS 桥请求 Kotlin 追加下一章/回填上一章，实现无缝连续阅读
+     * - 滚动接近底部/顶部时通过 JS 桥请求 Kotlin 追加下一章/回填上一章，实现无缝连续阅读；
+     *   插入后回执（onAppended/onPrepended），原生侧据此一次只发一章；脚本启动时回 onReady，
+     *   页面里的 put() 再按章号落位兜底——三者共同保证章序不会因并发落地而插反
      * - restoreRatio 恢复章内位置；targetPage >= 0 时恢复到精确页码（pdf/cbz 页级导航）
      *
      * @param anchorCh 进入时所在的章节号：restoreRatio 是相对这一章算的（回填了上一章后它不再是最上面的子节点）
@@ -221,6 +223,8 @@ var TR=${"%.6f".format(restoreRatio)};
 var TP=$targetPage;
 var AC=$anchorCh;
 var strip=document.getElementById('strip');
+// 新长条的脚本已就绪：换页空档里旧页面迟到上报所欠的追加/回填，原生侧从这里重新起算
+try{A.onReady();}catch(e){}
 var t=null,tries=0,stable=0,prevH=-1;
 function stop(){if(t){clearInterval(t);t=null;}}
 document.addEventListener('touchstart',stop,{passive:true,once:true});
@@ -251,29 +255,41 @@ t=setInterval(function(){
     stop();
   }
 },150);
+// 按章号落位（不依赖到达顺序）：插到第一个章号更大的节点之前，“全书完”始终垫底；同一章重发则原地替换。
+// 落点在视口顶部或其上方时，插入后把滚动位置下移同样的量，视口里的内容才不会跳
+function put(index,inner){
+  var d=document.createElement('div');
+  d.setAttribute('data-ch',index);
+  d.innerHTML=inner;
+  var old=strip.querySelector('[data-ch="'+index+'"]');
+  if(old){strip.replaceChild(d,old);return d;}
+  var kids=strip.children,at=null;
+  for(var i=0;i<kids.length;i++){
+    var a=+kids[i].getAttribute('data-ch');
+    if(a<0||a>index){at=kids[i];break;}
+  }
+  var keep=!!at&&at.getBoundingClientRect().top<=0,h1=strip.offsetHeight;
+  strip.insertBefore(d,at||null);
+  if(keep)window.scrollBy(0,strip.offsetHeight-h1);
+  return d;
+}
 window.__comic={
-  append:function(index,inner){
-    var d=document.createElement('div');
-    d.setAttribute('data-ch',index);
-    d.innerHTML=inner;
-    strip.appendChild(d);
+  append:function(index,inner,gen){
+    if(index<0){var tail=document.createElement('div');tail.setAttribute('data-ch',-1);tail.innerHTML=inner;strip.appendChild(tail);}
+    else put(index,inner);
     // 追加后立刻重新报告：如果当前仍不足一屏，原生端会继续接下一章，
     // 不要求用户先滑动才能触发下一次加载。
+    try{A.onAppended(gen);}catch(e){}
     setTimeout(report,0);
     setTimeout(report,220);
   },
-  prepend:function(index,inner){
-    var d=document.createElement('div');
-    d.setAttribute('data-ch',index);
-    d.innerHTML=inner;
-    var h1=strip.offsetHeight;
-    strip.insertBefore(d,strip.firstChild);
-    window.scrollBy(0,strip.offsetHeight-h1);
+  prepend:function(index,inner,gen){
+    var d=put(index,inner);
     // 回填章靠近视口的尾部图片立即加载：懒加载要等进入范围才开始取图+解码，
     // 向下滑到章界前有充足时间出图，向上回填则一插入就在视口边上
     var imgs=d.querySelectorAll('img'),acc=0;
     for(var i=imgs.length-1;i>=0&&acc<window.innerHeight*3;i--){acc+=imgs[i].getBoundingClientRect().height;imgs[i].loading='eager';}
-    try{A.onPrepended();}catch(e){}
+    try{A.onPrepended(gen);}catch(e){}
     setTimeout(report,0);
     setTimeout(report,220);
   },

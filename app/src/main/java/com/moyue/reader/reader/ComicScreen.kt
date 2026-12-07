@@ -110,7 +110,10 @@ private class ComicBridge(
     private val pageCb: (Int) -> Unit,
     private val nearEndCb: () -> Unit,
     private val reachTopCb: () -> Unit,
-    private val prependedCb: () -> Unit,
+    /** 回执带长条代号：换页前旧页面迟到的回执不作数 */
+    private val prependedCb: (Int) -> Unit,
+    private val appendedCb: (Int) -> Unit,
+    private val readyCb: () -> Unit,
 ) {
     private val handler = Handler(Looper.getMainLooper())
 
@@ -136,8 +139,20 @@ private class ComicBridge(
 
     /** 回填已插入页面（eval 是异步执行的，原生侧要等这一下才算真正完成） */
     @JavascriptInterface
-    fun onPrepended() {
-        handler.post(prependedCb)
+    fun onPrepended(gen: Int) {
+        handler.post { prependedCb(gen) }
+    }
+
+    /** 追加已插入页面 */
+    @JavascriptInterface
+    fun onAppended(gen: Int) {
+        handler.post { appendedCb(gen) }
+    }
+
+    /** 新长条的脚本已开始执行：此前的追加/回填请求一律作废，从这里重新起算 */
+    @JavascriptInterface
+    fun onReady() {
+        handler.post(readyCb)
     }
 }
 
@@ -171,8 +186,12 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
     var curPage by remember(b.id) { mutableIntStateOf(if (b.page >= 0) b.page else -1) }
     var appendedFrom by remember(b.id) { mutableIntStateOf(-1) }
     var appendedTo by remember(b.id) { mutableIntStateOf(-1) }
+    var appending by remember(b.id) { mutableStateOf(false) }
+    var appendTicket by remember(b.id) { mutableIntStateOf(0) }
     var prepending by remember(b.id) { mutableStateOf(false) }
     var prependTicket by remember(b.id) { mutableIntStateOf(0) }
+    /** 新长条的脚本是否已就绪：就绪前不追加/回填 */
+    var pageReady by remember(b.id) { mutableStateOf(false) }
     var stripGen by remember(b.id) { mutableIntStateOf(0) }
     var flat by remember(b.id) { mutableStateOf<FlatEpub?>(null) }
     var tailAdded by remember(b.id) { mutableStateOf(false) }
@@ -188,7 +207,9 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
     // 给 JS 桥用的可刷新回调（避免工厂闭包过期）
     val nearEndAction = remember { mutableStateOf<(() -> Unit)?>(null) }
     val reachTopAction = remember { mutableStateOf<(() -> Unit)?>(null) }
-    val prependedAction = remember { mutableStateOf<(() -> Unit)?>(null) }
+    val prependedAction = remember { mutableStateOf<((Int) -> Unit)?>(null) }
+    val appendedAction = remember { mutableStateOf<((Int) -> Unit)?>(null) }
+    val readyAction = remember { mutableStateOf<(() -> Unit)?>(null) }
     // PDF 页面按需渲染（shouldInterceptRequest 在后台线程调用）
     val pdfPageAction = remember { mutableStateOf<((Int) -> ByteArray?)?>(null) }
 
@@ -392,7 +413,17 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
         // 长条代号：重建后在途的追加/回填作废，免得把旧上下文的章节塞进新长条
         val gen = stripGen + 1
         stripGen = gen
+        // 新页面就绪（onReady）前不追加/回填：旧页面迟到的滚动上报若在换页空档里发车，
+        // eval 会落进即将被替换的旧页面——章号记了账，内容却没进新长条，这一章就此缺失
+        pageReady = false
+        appending = false
+        prepending = false
         val dir = repo.bookDir(b.id)
+        // 兜底放得宽一点：新页面若迟迟不提交而旧页面还在上报，提前放行会让 eval 落进旧页面
+        scope.launch {
+            delay(3000)
+            if (gen == stripGen) pageReady = true // 页面没回 onReady 的兜底
+        }
         scope.launch(Dispatchers.IO) {
             if (flat == null && mergeCfg > 0 && b.format == "epub" &&
                 b.mode == com.moyue.reader.data.BookRepository.MODE_COMIC
@@ -429,30 +460,45 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
     }
 
     fun appendNext() {
+        // 一次只追加一章（与回填对称）：并发追加各自在 IO 线程构建，回主线程落地的先后不保证，
+        // 单列下一章一图的漫画会被插反（看着像少了一页）
+        if (!pageReady || appending) return
         if (appendedTo - curCh >= 6) return   // 向下最多预挂 6 章
         val next = appendedTo + 1
+        val gen = stripGen
         if (next > b.spine.lastIndex) {
             if (!tailAdded && appendedTo == b.spine.lastIndex) {
                 tailAdded = true
                 val payload = JSONObject.quote("<div class=\"tail\">· 全书完 ·</div>")
-                web?.eval("window.__comic&&window.__comic.append(-1, $payload)")
+                web?.eval("window.__comic&&window.__comic.append(-1, $payload, $gen)")
             }
             return
         }
         appendedTo = next
-        val gen = stripGen
+        appending = true
+        val ticket = appendTicket + 1
+        appendTicket = ticket
         val dir = repo.bookDir(b.id)
         scope.launch(Dispatchers.IO) {
             val payload = JSONObject.quote(chapterInner(dir, next))
             withContext(Dispatchers.Main) {
-                if (gen == stripGen) {
-                    web?.eval("window.__comic&&window.__comic.append($next, $payload)")
+                if (gen != stripGen) {
+                    if (appendTicket == ticket) appending = false
+                    return@withContext
+                }
+                // eval 是异步执行的：appending 要等页面回 onAppended 再清，
+                // 否则这段空档里的滚动上报会再发起一次追加
+                web?.eval("window.__comic&&window.__comic.append($next, $payload, $gen)")
+                scope.launch {
+                    delay(2000)
+                    if (appendTicket == ticket) appending = false // 页面没回 ack 的兜底
                 }
             }
         }
     }
 
     fun prependPrev() {
+        if (!pageReady) return
         // 一次只回填一章：构建期间滚动回调还会连着触发，不拦会一次把 3 章全塞进来。
         // 落地后页面会再上报一次，仍在前瞻范围内就继续回填下一章
         if (prepending) return
@@ -469,12 +515,12 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
             val payload = JSONObject.quote(chapterInner(dir, prev))
             withContext(Dispatchers.Main) {
                 if (gen != stripGen) {
-                    prepending = false
+                    if (prependTicket == ticket) prepending = false
                     return@withContext
                 }
                 // eval 是异步执行的：prepending 要等页面回 onPrepended 再清，
                 // 否则这段空档里的滚动上报会再发起一次回填
-                web?.eval("window.__comic&&window.__comic.prepend($prev, $payload)")
+                web?.eval("window.__comic&&window.__comic.prepend($prev, $payload, $gen)")
                 scope.launch {
                     delay(2000)
                     if (prependTicket == ticket) prepending = false // 页面没回 ack 的兜底
@@ -517,7 +563,10 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
         }
         nearEndAction.value = { appendNext() }
         reachTopAction.value = { prependPrev() }
-        prependedAction.value = { prepending = false }
+        // 只认当前长条的回执：换页前旧页面迟到的回执不能清掉新长条的在途标记
+        prependedAction.value = { gen -> if (gen == stripGen) prepending = false }
+        appendedAction.value = { gen -> if (gen == stripGen) appending = false }
+        readyAction.value = { pageReady = true }
         pdfPageAction.value = { n ->
             if (b.format == "pdf") {
                 PdfSupport.renderPage(
@@ -643,7 +692,9 @@ fun ComicScreen(bookId: String, onExit: () -> Unit, onSwitchMode: () -> Unit) {
                             },
                             nearEndCb = { nearEndAction.value?.invoke() },
                             reachTopCb = { reachTopAction.value?.invoke() },
-                            prependedCb = { prependedAction.value?.invoke() },
+                            prependedCb = { gen -> prependedAction.value?.invoke(gen) },
+                            appendedCb = { gen -> appendedAction.value?.invoke(gen) },
+                            readyCb = { readyAction.value?.invoke() },
                         ),
                         "__AndroidComic",
                     )
